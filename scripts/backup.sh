@@ -14,9 +14,14 @@ fi
 WHERE_BACKUP=${WHERE_BACKUP:-/hdd5/BACKUPS}
 DB_NAMES=${DB_NAMES:-octopus testdb_oct}
 
-export PGPASSWORD=${PGPASSWORD:-"password_should_be_secret"}
-export PGUSER=${PGUSER:-postgres}
+# The login is di_backup: read-only on octopus and testdb_oct, no superuser.
+# Its password is never set here; libpq reads ~/.pgpass of the user running the
+# bot (entries for di_backup on octopus and testdb_oct). Do not export
+# PGPASSWORD: it would override ~/.pgpass.
+export PGUSER=${PGUSER:-di_backup}
 export PGHOST=${PGHOST:-localhost}
+# The dumps hold password hashes and project data: owner-only files.
+umask 077
 
 decimate_backups() {
   local db_name="$1"
@@ -82,3 +87,20 @@ for DB_NAME in $DB_NAMES; do
   echo "Applying retention policy for $DB_NAME backups..."
   decimate_backups "$DB_NAME"
 done
+
+# Roles, memberships, role settings: pg_dump --create does not include them, and
+# a restore needs the di_* roles first. --no-role-passwords lets a login that is
+# not a superuser run it; passwords live in the Keychain and ~/.pgpass, so after
+# a restore new ones are set.
+GLOBALS_DB=${GLOBALS_DB:-octopus}
+GLOBALS_TO=$WHERE_BACKUP/globals_$(date +%Y-%m-%d_%H-%M-%S).sql
+echo "Backing up roles to $GLOBALS_TO"
+if pg_dumpall --globals-only --no-role-passwords --database="$GLOBALS_DB" --file="$GLOBALS_TO"; then
+  gzip "$GLOBALS_TO"
+  echo "Globals backup completed successfully!"
+else
+  echo "Globals backup FAILED!"
+  rm -f "$GLOBALS_TO"
+fi
+# They are small: keep a month.
+find "$WHERE_BACKUP" -maxdepth 1 -type f -name 'globals_*.sql.gz' -mtime +30 -print -delete
