@@ -243,3 +243,19 @@ follows `di-deploy-pyapps`. Preview still uses file mode.
     args: di-deploy-diback1
     interval: 60
 ```
+
+`report_journal.sh -t <identifier>` follows a syslog identifier instead
+(`journalctl -t`), for lines written with `logger -t <identifier>`. Units and
+identifiers cannot be mixed. The cursor state is kept per argument string, so
+`-t di-hardening` has its own state file and the unit tasks keep theirs. When
+the identifier has no entries yet, the first run starts at the newest entry of
+the whole journal. Root writes these lines to the system journal, so the bot
+must run in the `systemd-journal` group (`sg systemd-journal -c "python main.py"`);
+the script exits with an error otherwise.
+
+```yaml
+  - name: hardening-rollback
+    path: scripts/report_task_log/report_journal.sh
+    args: -t di-hardening
+    interval: 60
+```
