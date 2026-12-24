@@ -99,6 +99,7 @@ class OctopusBotHandler:
         self.config_last_modified = self._get_file_modified_time(self.config_file_path)
 
         self._main_tasks: list[asyncio.Task] = []
+        self._periodic_tasks: set[asyncio.Task] = set()
 
         self._setup_handlers()
 
@@ -270,7 +271,7 @@ class OctopusBotHandler:
         )
         await update.message.reply_text("🛑 Shutting down the bot. Goodbye!")
 
-        for task in self._main_tasks:
+        for task in [*self._main_tasks, *self._periodic_tasks]:
             task.cancel()
 
     def _is_admin_user(self, user_id: int) -> bool:
@@ -800,6 +801,37 @@ class OctopusBotHandler:
         schedule.clear()
         logger.info("Cleared all scheduled jobs")
 
+    def _start_periodic_script(self, script_name: str) -> asyncio.Task:
+        """Start a periodic script task and keep a strong reference to it.
+
+        The event loop keeps only weak references to tasks, so a task that
+        nothing else references can be garbage-collected mid-run and vanish
+        without a log line. Keeping it in ``_periodic_tasks`` until it
+        finishes prevents that. The done callback also reports cancellations
+        and uncaught exceptions, which ``execute_periodic_script`` does not.
+        """
+        task = asyncio.create_task(self.execute_periodic_script(script_name))
+        self._periodic_tasks.add(task)
+        task.add_done_callback(
+            lambda done: self._on_periodic_task_done(script_name, done)
+        )
+        return task
+
+    def _on_periodic_task_done(self, script_name: str, task: asyncio.Task) -> None:
+        """Release the task reference and log how it ended."""
+        self._periodic_tasks.discard(task)
+        if task.cancelled():
+            logger.warning("Periodic script '%s' task was cancelled", script_name)
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                "Periodic script '%s' task failed: %s",
+                script_name,
+                exc,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
     def _schedule_periodic_scripts(self) -> None:
         """Schedule periodic scripts based on configuration."""
         for script in self.config.periodic_scripts:
@@ -807,8 +839,8 @@ class OctopusBotHandler:
             if getattr(script, "time", None):
                 try:
                     schedule.every().day.at(script.time).do(
-                        lambda script_name=script.name: asyncio.create_task(
-                            self.execute_periodic_script(script_name)
+                        lambda script_name=script.name: self._start_periodic_script(
+                            script_name
                         )
                     )
                     logger.info(
@@ -824,8 +856,8 @@ class OctopusBotHandler:
             if script.interval:
                 interval = script.interval
                 schedule.every(interval).seconds.do(
-                    lambda script_name=script.name: asyncio.create_task(
-                        self.execute_periodic_script(script_name)
+                    lambda script_name=script.name: self._start_periodic_script(
+                        script_name
                     )
                 )
                 logger.info(
