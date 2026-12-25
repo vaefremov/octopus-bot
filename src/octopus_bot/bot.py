@@ -4,11 +4,13 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from typing import Set
 
 import schedule
 from telegram import Update
+from telegram.error import NetworkError, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes
 from telegram.request import HTTPXRequest
 
@@ -100,6 +102,10 @@ class OctopusBotHandler:
 
         self._main_tasks: list[asyncio.Task] = []
         self._periodic_tasks: set[asyncio.Task] = set()
+
+        # Telegram allows about one message per second per chat.
+        self._min_chat_send_interval = 1.1
+        self._last_send_at: dict[int, float] = {}
 
         self._setup_handlers()
 
@@ -210,20 +216,112 @@ class OctopusBotHandler:
                 "ℹ️ You are not currently subscribed to broadcast messages."
             )
 
+    @staticmethod
+    def _retry_after_seconds(error: RetryAfter) -> float:
+        value = error.retry_after
+        if isinstance(value, timedelta):
+            return value.total_seconds()
+        return float(value)
+
+    async def _pace_chat(self, chat_id: int) -> None:
+        """Wait until the per-chat send interval has passed."""
+        last = self._last_send_at.get(chat_id)
+        if last is None:
+            return
+        wait = self._min_chat_send_interval - (time.monotonic() - last)
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+    async def _send_chat_message(
+        self, chat_id: int, text: str, *, max_attempts: int = 3, **kwargs
+    ) -> bool:
+        """Send one message to one chat with pacing and retries.
+
+        Sends to the same chat are spaced by ``_min_chat_send_interval``.
+        Flood control (``RetryAfter``) waits the time Telegram asks for;
+        network errors back off 1 s, 2 s. Every outcome is logged with the
+        returned ``message_id`` (or the error), so a broadcast can be checked
+        against the chat.
+
+        Returns:
+            True when Telegram accepted the message.
+        """
+        for attempt in range(1, max_attempts + 1):
+            await self._pace_chat(chat_id)
+            try:
+                sent = await self.app.bot.send_message(
+                    chat_id=chat_id, text=text, **kwargs
+                )
+            except RetryAfter as e:
+                delay = self._retry_after_seconds(e) + 0.5
+                if attempt < max_attempts:
+                    logger.warning(
+                        "Telegram flood control for chat %d, retrying in %.1f s (attempt %d/%d)",
+                        chat_id,
+                        delay,
+                        attempt,
+                        max_attempts,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                logger.error(
+                    "Failed to send message to %d after %d attempts: %s",
+                    chat_id,
+                    max_attempts,
+                    e,
+                )
+                return False
+            except NetworkError as e:
+                delay = float(2 ** (attempt - 1))
+                if attempt < max_attempts:
+                    logger.warning(
+                        "Network error sending to chat %d, retrying in %.1f s (attempt %d/%d): %s",
+                        chat_id,
+                        delay,
+                        attempt,
+                        max_attempts,
+                        e,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                logger.error(
+                    "Failed to send message to %d after %d attempts: %s",
+                    chat_id,
+                    max_attempts,
+                    e,
+                )
+                return False
+            except TelegramError as e:
+                logger.error("Failed to send message to %d: %s", chat_id, e)
+                if "bot was blocked" in str(e).lower():
+                    self.subscribers.discard(chat_id)
+                    self._save_subscribers()
+                return False
+            except Exception as e:
+                logger.error("Failed to send message to %d: %s", chat_id, e)
+                return False
+            self._last_send_at[chat_id] = time.monotonic()
+            logger.info(
+                "Sent message to chat %d: message_id=%s",
+                chat_id,
+                getattr(sent, "message_id", None),
+            )
+            return True
+        return False
+
     async def broadcast_message(self, message: str):
         successful_sends = 0
         failed_sends = 0
-        for user_id in self.subscribers:
-            try:
-                await self.app.bot.send_message(chat_id=user_id, text=message)
+        for user_id in self.subscribers.copy():
+            if await self._send_chat_message(user_id, message):
                 successful_sends += 1
-            except Exception as e:
-                logger.error(f"Failed to send message to {user_id}: {e}")
+            else:
                 failed_sends += 1
-                # Remove user if bot is blocked
-                if "bot was blocked" in str(e).lower():
-                    self.subscribers.discard(user_id)
-                    self._save_subscribers()
+        logger.info(
+            "Broadcast message: %d sent, %d failed",
+            successful_sends,
+            failed_sends,
+        )
         return successful_sends, failed_sends
 
     async def broadcast_command(
@@ -320,27 +418,7 @@ class OctopusBotHandler:
         else:
             chunks = [output]
 
-        for user_id in self.subscribers.copy():
-            try:
-                # Send title
-                await self.app.bot.send_message(
-                    chat_id=user_id, text=f"📢 ** {title} **"
-                )
-
-                # Send output chunks
-                for i, chunk in enumerate(chunks):
-                    await self.app.bot.send_message(
-                        chat_id=user_id,
-                        text=f"```\n{chunk}\n```",
-                        parse_mode="Markdown",
-                    )
-
-            except Exception as e:
-                logger.error(f"Failed to broadcast to user {user_id}: {e}")
-                # Remove user if bot is blocked
-                if "bot was blocked" in str(e).lower():
-                    self.subscribers.discard(user_id)
-                    self._save_subscribers()
+        await self.broadcast_chunks(title, chunks, send_title=True)
 
     async def broadcast_chunks(
         self, title: str, chunks: list[str], send_title: bool = True
@@ -358,29 +436,33 @@ class OctopusBotHandler:
             logger.debug(f"Skipping broadcast for '{title}': chunks are empty")
             return
 
+        sent_users = 0
+        failed_users = 0
         for user_id in self.subscribers.copy():
-            try:
-                if send_title:
-                    await self.app.bot.send_message(
-                        chat_id=user_id,
-                        text=f"📢 ** {title} **",
-                    )
-
+            ok = True
+            if send_title:
+                ok = await self._send_chat_message(user_id, f"📢 ** {title} **")
+            if ok:
                 for chunk in chunks:
                     if not chunk or not chunk.strip():
                         continue
-                    await self.app.bot.send_message(
-                        chat_id=user_id,
-                        text=f"```\n{chunk}\n```",
+                    ok = await self._send_chat_message(
+                        user_id,
+                        f"```\n{chunk}\n```",
                         parse_mode="Markdown",
                     )
-
-            except Exception as e:
-                logger.error(f"Failed to broadcast to user {user_id}: {e}")
-                # Remove user if bot is blocked
-                if "bot was blocked" in str(e).lower():
-                    self.subscribers.discard(user_id)
-                    self._save_subscribers()
+                    if not ok:
+                        break
+            if ok:
+                sent_users += 1
+            else:
+                failed_users += 1
+        logger.info(
+            "Broadcast '%s': %d subscribers sent, %d failed",
+            title,
+            sent_users,
+            failed_users,
+        )
 
     async def broadcast_config_reload(
         self, success: bool, error_message: str = None
@@ -399,18 +481,9 @@ class OctopusBotHandler:
 
         # Send to all subscribers
         for user_id in self.subscribers.copy():
-            try:
-                await self.app.bot.send_message(
-                    chat_id=user_id, text=message, parse_mode="Markdown"
-                )
-            except Exception as e:
-                logger.error(
-                    f"Failed to send config reload notification to user {user_id}: {e}"
-                )
-                # Remove user if bot is blocked
-                if "bot was blocked" in str(e).lower():
-                    self.subscribers.discard(user_id)
-                    self._save_subscribers()
+            await self._send_chat_message(
+                user_id, message, parse_mode="Markdown"
+            )
 
     async def check_config_changes(self) -> None:
         """Check if the configuration file has been modified and reload if necessary."""
