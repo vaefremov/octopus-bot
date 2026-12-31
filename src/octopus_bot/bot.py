@@ -7,6 +7,7 @@ import os
 import time
 from datetime import datetime, timedelta
 from typing import Set
+from urllib.parse import urlsplit
 
 import schedule
 from telegram import Update
@@ -24,6 +25,23 @@ from .server_ops import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def redact_proxy_url(proxy: str) -> str:
+    """Return scheme://host:port for a proxy URL, without credentials."""
+    try:
+        parts = urlsplit(proxy)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "<proxy>"
+    if not parts.scheme or not host:
+        return "<proxy>"
+    if ":" in host:
+        host = f"[{host}]"
+    if port is not None:
+        host += f":{port}"
+    return f"{parts.scheme}://{host}"
 
 
 def escape_markdown(text: str) -> str:
@@ -79,7 +97,7 @@ class OctopusBotHandler:
         self.config = config
         builder = Application.builder().token(config.telegram_token)
         if config.proxy:
-            logger.info("Using proxy: %s", config.proxy)
+            logger.info("Using proxy: %s", redact_proxy_url(config.proxy))
             builder = (
                 builder
                 .request(HTTPXRequest(proxy=config.proxy))
